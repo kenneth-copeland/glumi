@@ -1,0 +1,236 @@
+#!/bin/sh
+set -eu
+
+# --- Defaults ---
+DEFAULT_STACK="dev"
+
+# --- Executables (overridable for testing) ---
+PULUMI_CMD="${GLUMI_PULUMI:-pulumi}"
+SOPS_CMD="${GLUMI_SOPS:-sops}"
+YQ_CMD="${GLUMI_YQ:-yq}"
+
+# --- Usage ---
+usage() {
+    cat <<'EOF'
+Usage: glumi [OPTIONS] <source-file>
+
+Wrap Pulumi as a pure function: source file → encrypted state artifact.
+Detects language from file extension, manages temp backend, encrypts
+output with SOPS. The only persistent artifact is <name>.yaml.enc.
+
+Options:
+  -s, --stack NAME    Stack name (default: dev).
+                      Also settable via GLUMI_STACK env var.
+  -c, --config FILE   Config JSON/YAML to pass to Pulumi.
+                      Also settable via GLUMI_CONFIG env var.
+  -p, --preview       Dry-run only, don't apply changes.
+                      Also settable via GLUMI_PREVIEW=1.
+  -d, --diff          Preview with detailed property diffs.
+                      Also settable via GLUMI_DIFF=1.
+      --destroy       Tear down resources.
+                      Also settable via GLUMI_DESTROY=1.
+      --sops-config FILE
+                      Path to .sops.yaml. Default: auto-detected by SOPS.
+                      Also settable via GLUMI_SOPS_CONFIG env var.
+  -h, --help          Show this help.
+
+Runtime detection:
+  .ts, .js  → nodejs    .py      → python
+  .go       → go        .yaml    → yaml
+
+Output: <basename>.yaml.enc in the same directory as the source file.
+
+Examples:
+  glumi tunnel.ts                 # apply, output tunnel.yaml.enc
+  glumi -p tunnel.ts              # preview only
+  glumi -d tunnel.ts              # preview with diffs
+  glumi -s prod tunnel.ts         # target prod stack
+  glumi --destroy tunnel.ts       # tear down resources
+  glumi -c config.json tunnel.ts  # pass config file
+EOF
+    exit 0
+}
+
+# --- Parse options ---
+OPT_STACK=""
+OPT_CONFIG=""
+OPT_PREVIEW=""
+OPT_DIFF=""
+OPT_DESTROY=""
+OPT_SOPS_CONFIG=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help)      usage ;;
+        -s|--stack)     OPT_STACK="$2"; shift 2 ;;
+        --stack=*)      OPT_STACK="${1#--stack=}"; shift ;;
+        -s*)            OPT_STACK="${1#-s}"; shift ;;
+        -c|--config)    OPT_CONFIG="$2"; shift 2 ;;
+        --config=*)     OPT_CONFIG="${1#--config=}"; shift ;;
+        -c*)            OPT_CONFIG="${1#-c}"; shift ;;
+        -p|--preview)   OPT_PREVIEW=1; shift ;;
+        -d|--diff)      OPT_DIFF=1; shift ;;
+        --destroy)      OPT_DESTROY=1; shift ;;
+        --sops-config)  OPT_SOPS_CONFIG="$2"; shift 2 ;;
+        --sops-config=*) OPT_SOPS_CONFIG="${1#--sops-config=}"; shift ;;
+        --)             shift; break ;;
+        -*)             echo "glumi: unknown option '$1'" >&2; exit 1 ;;
+        *)              break ;;
+    esac
+done
+
+# Resolve settings: flag > env > default
+STACK="${OPT_STACK:-${GLUMI_STACK:-$DEFAULT_STACK}}"
+CONFIG="${OPT_CONFIG:-${GLUMI_CONFIG:-}}"
+PREVIEW="${OPT_PREVIEW:-${GLUMI_PREVIEW:-0}}"
+DIFF="${OPT_DIFF:-${GLUMI_DIFF:-0}}"
+DESTROY="${OPT_DESTROY:-${GLUMI_DESTROY:-0}}"
+SOPS_CONFIG="${OPT_SOPS_CONFIG:-${GLUMI_SOPS_CONFIG:-}}"
+
+# Build SOPS flags (always specify yaml type since .yaml.enc isn't recognized)
+SOPS_FLAGS="--input-type yaml --output-type yaml"
+if [ -n "$SOPS_CONFIG" ]; then
+    SOPS_FLAGS="$SOPS_FLAGS --config $SOPS_CONFIG"
+fi
+
+# --- Validate source file argument ---
+if [ $# -eq 0 ]; then
+    echo "glumi: missing source file" >&2
+    exit 1
+fi
+
+SOURCE_FILE="$1"
+if [ ! -f "$SOURCE_FILE" ]; then
+    echo "glumi: source file not found: $SOURCE_FILE" >&2
+    exit 1
+fi
+
+# Resolve paths
+SOURCE_DIR="$(cd "$(dirname "$SOURCE_FILE")" && pwd)"
+SOURCE_BASE="$(basename "$SOURCE_FILE")"
+SOURCE_NAME="${SOURCE_BASE%.*}"
+SOURCE_EXT="${SOURCE_BASE##*.}"
+STATE_ENC="${SOURCE_DIR}/${SOURCE_NAME}.yaml.enc"
+
+# --- Detect Pulumi runtime from extension ---
+detect_runtime() {
+    case "$1" in
+        ts|js)    echo "nodejs" ;;
+        py)       echo "python" ;;
+        go)       echo "go" ;;
+        yaml|yml) echo "yaml" ;;
+        *)        echo "" ;;
+    esac
+}
+
+RUNTIME=$(detect_runtime "$SOURCE_EXT")
+if [ -z "$RUNTIME" ]; then
+    echo "glumi: unsupported file extension '.$SOURCE_EXT'" >&2
+    echo "glumi: supported: .ts .js .py .go .yaml .yml" >&2
+    exit 1
+fi
+
+# --- Check dependencies ---
+for cmd in "$PULUMI_CMD" "$SOPS_CMD" "$YQ_CMD"; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "glumi: required command not found: $cmd" >&2
+        exit 1
+    fi
+done
+
+# --- Ensure .gitignore in output directory ---
+ensure_gitignore() {
+    gitignore="${SOURCE_DIR}/.gitignore"
+    marker="# glumi intermediates"
+    if [ -f "$gitignore" ] && grep -q "$marker" "$gitignore" 2>/dev/null; then
+        return
+    fi
+    cat >> "$gitignore" <<'GITIGNORE'
+
+# glumi intermediates
+*.yaml
+!*.yaml.enc
+GITIGNORE
+}
+
+ensure_gitignore
+
+# --- Create temp workspace ---
+# All intermediates go in a temp dir (encrypted RAM if using cryptmp).
+GLUMI_TMPDIR=$(mktemp -d -p "${TMPDIR:-/tmp}" glumi.XXXXXX)
+PULUMI_DIR="${GLUMI_TMPDIR}/pulumi"
+TMP_JSON="${GLUMI_TMPDIR}/state.json"
+SENTINEL="${GLUMI_TMPDIR}/glumi.running"
+mkdir -p "$PULUMI_DIR"
+
+cleanup() {
+    rm -rf "$GLUMI_TMPDIR"
+    # Remove generated Pulumi.yaml only if we created it
+    if [ "${CREATED_PULUMI_YAML:-0}" = "1" ]; then
+        rm -f "${SOURCE_DIR}/Pulumi.yaml"
+    fi
+}
+trap cleanup EXIT
+
+# Write sentinel for crash recovery
+echo "pulumi_dir=$PULUMI_DIR" > "$SENTINEL"
+echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$SENTINEL"
+
+# --- Generate Pulumi.yaml if needed ---
+CREATED_PULUMI_YAML=0
+if [ ! -f "${SOURCE_DIR}/Pulumi.yaml" ]; then
+    cat > "${SOURCE_DIR}/Pulumi.yaml" <<PULYAML
+name: ${SOURCE_NAME}
+runtime: ${RUNTIME}
+main: ${SOURCE_BASE}
+PULYAML
+    CREATED_PULUMI_YAML=1
+fi
+
+# --- Bootstrap Pulumi backend ---
+export PULUMI_HOME="$PULUMI_DIR"
+export PULUMI_CONFIG_PASSPHRASE=""
+
+cd "$SOURCE_DIR"
+"$PULUMI_CMD" login "file://$PULUMI_DIR" >/dev/null 2>&1
+"$PULUMI_CMD" stack init "$STACK" >/dev/null 2>&1 || true
+
+# Import existing state if encrypted state file exists
+if [ -f "$STATE_ENC" ]; then
+    "$SOPS_CMD" $SOPS_FLAGS --decrypt "$STATE_ENC" | "$YQ_CMD" -o=json > "$TMP_JSON"
+    "$PULUMI_CMD" stack import --file "$TMP_JSON" >/dev/null 2>&1
+fi
+
+# --- Apply Pulumi config if provided ---
+if [ -n "$CONFIG" ]; then
+    if [ ! -f "$CONFIG" ]; then
+        echo "glumi: config file not found: $CONFIG" >&2
+        exit 1
+    fi
+    # Read config values and set them via pulumi config
+    "$YQ_CMD" -o=json "$CONFIG" | while IFS='=' read -r key value; do
+        "$PULUMI_CMD" config set "$key" "$value" 2>/dev/null || true
+    done
+fi
+
+# --- Execute Pulumi ---
+if [ "$DESTROY" = "1" ]; then
+    "$PULUMI_CMD" destroy --yes --stack "$STACK" --non-interactive
+elif [ "$DIFF" = "1" ]; then
+    "$PULUMI_CMD" preview --stack "$STACK" --diff --non-interactive
+    exit 0
+elif [ "$PREVIEW" = "1" ]; then
+    "$PULUMI_CMD" preview --stack "$STACK" --non-interactive
+    exit 0
+else
+    "$PULUMI_CMD" up --yes --stack "$STACK" --skip-preview --non-interactive
+fi
+
+# --- Export and encrypt state ---
+"$PULUMI_CMD" stack export --show-secrets > "$TMP_JSON"
+
+# Convert JSON to YAML, encrypt with SOPS
+TMP_YAML="${GLUMI_TMPDIR}/${SOURCE_NAME}.tmp.yaml"
+"$YQ_CMD" -P < "$TMP_JSON" > "$TMP_YAML"
+"$SOPS_CMD" $SOPS_FLAGS --encrypt "$TMP_YAML" > "$STATE_ENC"
+
+echo "glumi: ${STATE_ENC}"

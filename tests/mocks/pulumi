@@ -1,0 +1,66 @@
+#!/bin/sh
+# Mock pulumi that simulates the CLI for testing.
+# Tracks calls in $GLUMI_MOCK_LOG so tests can verify the sequence.
+
+LOG="${GLUMI_MOCK_LOG:-/dev/null}"
+
+case "$1" in
+    login)
+        echo "pulumi login $*" >> "$LOG"
+        ;;
+    stack)
+        case "$2" in
+            init)
+                echo "pulumi stack init $*" >> "$LOG"
+                ;;
+            import)
+                echo "pulumi stack import $*" >> "$LOG"
+                ;;
+            export)
+                echo "pulumi stack export $*" >> "$LOG"
+                # Output a minimal valid Pulumi state
+                cat <<'STATE'
+{
+  "version": 3,
+  "deployment": {
+    "manifest": {
+      "time": "2026-03-30T00:00:00Z",
+      "magic": "test",
+      "version": "v3.0.0"
+    },
+    "resources": [
+      {
+        "urn": "urn:pulumi:dev::test::pulumi:pulumi:Stack::test-dev",
+        "custom": false,
+        "type": "pulumi:pulumi:Stack",
+        "outputs": {
+          "url": "https://example.com"
+        }
+      }
+    ]
+  }
+}
+STATE
+                ;;
+        esac
+        ;;
+    up)
+        echo "pulumi up $*" >> "$LOG"
+        ;;
+    preview)
+        echo "pulumi preview $*" >> "$LOG"
+        echo "Previewing update (dev):"
+        echo "Resources:"
+        echo "    1 unchanged"
+        ;;
+    destroy)
+        echo "pulumi destroy $*" >> "$LOG"
+        ;;
+    config)
+        echo "pulumi config $*" >> "$LOG"
+        ;;
+    *)
+        echo "mock pulumi: unknown command '$1'" >&2
+        exit 1
+        ;;
+esac
