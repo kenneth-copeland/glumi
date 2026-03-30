@@ -2,6 +2,15 @@
 
 **G**it + Pu**lumi** state management wrapper.
 
+glumi is an opinionated framework for managing infrastructure with
+[Pulumi](https://www.pulumi.com/) where state lives in your Git repository
+as SOPS-encrypted files — no remote backend required. Instead of a single
+monolithic stack that stands up everything at once, glumi encourages small,
+isolated units of infrastructure, each managed independently and composed
+through familiar build tools like Make. It is fully polyglot: TypeScript,
+Go, Python, and YAML Pulumi programs can coexist in the same project and
+be orchestrated together through dependency graphs.
+
 Treats Pulumi as a pure function: source file + config → encrypted state
 artifact stored in Git. Language-agnostic, Make-compatible, stateless
 between runs.
